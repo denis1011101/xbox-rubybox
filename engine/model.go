@@ -1,0 +1,123 @@
+//go:build llama
+
+package main
+
+/*
+#cgo linux LDFLAGS: -lllama -lggml -lggml-cpu -lggml-base -lstdc++ -lm -lpthread -ldl
+#cgo windows LDFLAGS: -lllama -l:ggml.a -l:ggml-cpu.a -l:ggml-base.a -lstdc++ -lwinpthread
+#include <stdlib.h>
+#include <llama.h>
+
+static int decode(struct llama_context *ctx, llama_token *tokens, int count) {
+    return llama_decode(ctx, llama_batch_get_one(tokens, count));
+}
+*/
+import "C"
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"unsafe"
+
+	"rubybox/internal/lan"
+)
+
+const (
+	contextSize = 1024
+	batchSize   = 64
+	outputLimit = 384
+)
+
+// Only the request holding the server's single inference slot may use this context.
+type model struct {
+	weights *C.struct_llama_model
+	ctx     *C.struct_llama_context
+}
+
+func load(path string) (*model, error) {
+	C.llama_backend_init()
+	name := C.CString(path)
+	defer C.free(unsafe.Pointer(name))
+	params := C.llama_model_default_params()
+	params.n_gpu_layers = 0
+	params.use_mmap = false
+	weights := C.llama_model_load_from_file(name, params)
+	if weights == nil {
+		return nil, errors.New("не удалось загрузить model.gguf")
+	}
+	cp := C.llama_context_default_params()
+	cp.n_ctx = contextSize
+	cp.n_batch = batchSize
+	cp.n_ubatch = batchSize
+	cp.n_threads = 2
+	cp.n_threads_batch = 2
+	ctx := C.llama_init_from_model(weights, cp)
+	if ctx == nil {
+		C.llama_model_free(weights)
+		return nil, errors.New("не удалось выделить контекст Qwen")
+	}
+	return &model{weights, ctx}, nil
+}
+
+func (m *model) generate(ctx context.Context, task string) (string, error) {
+	// Start inside a Ruby code block so that the first generated token is code.
+	prompt := "<|im_start|>system\nYou are a Ruby programmer. Write only concise, correct Ruby code using the standard library. No explanation, tests or usage examples.<|im_end|>\n<|im_start|>user\n" + task + "<|im_end|>\n<|im_start|>assistant\n```ruby\n"
+	input := C.CString(prompt)
+	defer C.free(unsafe.Pointer(input))
+	vocab := C.llama_model_get_vocab(m.weights)
+	tokens := make([]C.llama_token, contextSize-outputLimit)
+	n := int(C.llama_tokenize(vocab, input, C.int32_t(len(prompt)), &tokens[0], C.int32_t(len(tokens)), false, true))
+	if n <= 0 {
+		return "", lan.ErrTooLong
+	}
+	C.llama_memory_clear(C.llama_get_memory(m.ctx), true)
+	sampler := C.llama_sampler_init_greedy()
+	defer C.llama_sampler_free(sampler)
+	for i := 0; i < n; i += batchSize {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if C.decode(m.ctx, &tokens[i], C.int(min(batchSize, n-i))) != 0 {
+			return "", errors.New("ошибка обработки задания")
+		}
+	}
+	var out strings.Builder
+	var buf [512]C.char
+	for i := 0; i < outputLimit; i++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		id := C.llama_sampler_sample(sampler, m.ctx, -1)
+		if C.llama_vocab_is_eog(vocab, id) {
+			return finish(out.String())
+		}
+		size := C.llama_token_to_piece(vocab, id, &buf[0], C.int32_t(len(buf)), 0, false)
+		if size < 0 {
+			return "", fmt.Errorf("не удалось декодировать токен %d", id)
+		}
+		out.WriteString(C.GoStringN(&buf[0], C.int(size)))
+		if code, _, closed := strings.Cut(out.String(), "\n```"); closed {
+			return finish(code)
+		}
+		if C.decode(m.ctx, &id, 1) != 0 {
+			return "", errors.New("ошибка генерации")
+		}
+	}
+	return "", lan.ErrIncomplete
+}
+
+func finish(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.ContainsAny(s, "\x00\x1b") {
+		return "", lan.ErrIncomplete
+	}
+	return s, nil
+}
+
+func (m *model) close() {
+	C.llama_free(m.ctx)
+	C.llama_model_free(m.weights)
+	C.llama_backend_free()
+}

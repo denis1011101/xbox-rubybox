@@ -1,0 +1,15 @@
+/build/
+/rubybox.dll
+/rubybox.h
+/model.gguf
+/model-license.txt
+/llama-license.txt
+/rubyask
+*.download
+/bin/
+/obj/
+/.vs/
+/AppPackages/
+*.user
+*.pfx
+/rubyask.exe

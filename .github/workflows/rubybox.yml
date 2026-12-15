@@ -1,0 +1,43 @@
+name: RubyBox for Xbox
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: microsoft/setup-msbuild@v2
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-ninja
+          path-type: inherit
+      - name: Build signed RubyBox with verified local weights
+        shell: powershell
+        run: |
+          $env:Path = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;$env:Path"
+          .\build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Xbox-RubyBox-x64
+          retention-days: 7
+          compression-level: 0
+          path: |
+            AppPackages/**/*_Test/*.msix
+            AppPackages/**/*_Test/*.appx
+            AppPackages/**/*_Test/Dependencies/**/*.appx
+            AppPackages/**/*_Test/Dependencies/**/*.msix
+          if-no-files-found: error

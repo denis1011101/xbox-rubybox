@@ -1,0 +1,14 @@
+{
+  "llama": {
+    "url": "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/b6500",
+    "sha256": "f2a188b194f25178460eecda7a7619b34d0b53421588faa2e6f0287a96674f28"
+  },
+  "model": {
+    "url": "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+    "sha256": "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32"
+  },
+  "license": {
+    "url": "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/raw/ebb2015119c907b064c512bf053e945850b5875f/LICENSE",
+    "sha256": "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e"
+  }
+}
