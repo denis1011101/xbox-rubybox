@@ -65,10 +65,21 @@ $package = Get-ChildItem AppPackages -Recurse -File |
 if (!$package) { throw 'Missing sideload package' }
 $archive = [System.IO.Compression.ZipFile]::OpenRead($package.FullName)
 try {
-    foreach ($name in 'AppxSignature.p7x', 'RubyBox.exe', 'rubybox.dll', 'model.gguf', 'model-license.txt', 'llama-license.txt') {
+    foreach ($name in 'AppxSignature.p7x', 'RubyBox.exe', 'rubybox.dll', 'model-license.txt', 'llama-license.txt') {
         $entry = $archive.GetEntry($name)
         if (!$entry -or !$entry.Length) { throw "Missing $name in package" }
-        if ($name -eq 'model.gguf' -and $entry.Length -ne 491400064) { throw 'Wrong model size' }
+    }
+    if ($archive.GetEntry('model.gguf')) {
+        throw 'model.gguf must not be bundled in MSIX (models live in LocalFolder)'
     }
 } finally { $archive.Dispose() }
+
+# Keep only x64 dependencies so ARM/x86 packages are not shipped in the artifact.
+$depsDir = Join-Path $package.Directory.FullName 'Dependencies'
+if (Test-Path $depsDir) {
+    Get-ChildItem $depsDir -Directory | Where-Object { $_.Name -ne 'x64' } | Remove-Item -Recurse -Force
+}
+
+$sizeMiB = [Math]::Round($package.Length / 1MB, 2)
+Write-Host "Slim MSIX package: $($package.Name) ($sizeMiB MiB)"
 Get-FileHash $package.FullName -Algorithm SHA256

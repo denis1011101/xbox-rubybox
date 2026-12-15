@@ -2,6 +2,7 @@ package lan
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"runtime"
 	"strconv"
@@ -16,6 +17,8 @@ const DefaultMemoryLimitMiB = 1024
 type Snapshot struct {
 	Version         string           `json:"version"`
 	Model           string           `json:"model"`
+	ActiveModelFile string           `json:"active_model_file,omitempty"`
+	ModelLoaded     bool             `json:"model_loaded"`
 	Seq             uint64           `json:"seq"`
 	CodeSeq         uint64           `json:"code_seq"`
 	Address         string           `json:"address"`
@@ -42,6 +45,8 @@ type Snapshot struct {
 type StatusResponse struct {
 	Version         string  `json:"version"`
 	Model           string  `json:"model"`
+	ActiveModelFile string  `json:"active_model_file,omitempty"`
+	ModelLoaded     bool    `json:"model_loaded"`
 	Address         string  `json:"address"`
 	State           string  `json:"state"`
 	StatusText      string  `json:"status_text"`
@@ -69,6 +74,9 @@ type StateStore struct {
 	key              string
 	keyHidden        bool
 	connectedClient  string
+	modelName        string
+	activeModelFile  string
+	modelLoaded      bool
 	state            string
 	statusText       string
 	busy             bool
@@ -83,6 +91,7 @@ type StateStore struct {
 	memUsedBytes     uint64
 	memLimitBytes    uint64
 	hasExternalMem   bool
+	lastUploadReport int64
 	trust            *TrustStore
 }
 
@@ -91,10 +100,76 @@ func NewStateStore() *StateStore {
 	return &StateStore{
 		startedAt:     time.Now(),
 		seq:           1,
+		modelName:     ModelName,
+		modelLoaded:   true,
 		state:         "loading",
-		statusText:    "Загружаю Qwen2.5-Coder 0.5B…",
+		statusText:    "Загружаю модель…",
 		memLimitBytes: DefaultMemoryLimitMiB << 20,
 	}
+}
+
+// SetModel updates the active model display name and file name.
+func (s *StateStore) SetModel(displayName, filename string, loaded bool) {
+	s.mu.Lock()
+	if displayName != "" {
+		s.modelName = displayName
+	} else if !loaded {
+		s.modelName = "Модель не загружена"
+	}
+	s.activeModelFile = filename
+	s.modelLoaded = loaded
+	s.seq++
+	s.mu.Unlock()
+}
+
+// SetNeedsModel transitions the dashboard into awaiting a GGUF upload over LAN.
+func (s *StateStore) SetNeedsModel() {
+	s.mu.Lock()
+	s.modelName = "Модель не загружена"
+	s.activeModelFile = ""
+	s.modelLoaded = false
+	s.busy = false
+	s.state = "needs_model"
+	s.statusText = "Нет модели · отправьте GGUF: xbox model push model.gguf"
+	s.errMsg = ""
+	s.seq++
+	s.mu.Unlock()
+}
+
+// SetUploadProgress updates TV progress during a LAN model upload, throttled
+// to ~2 MiB intervals so the UI stays lightweight.
+func (s *StateStore) SetUploadProgress(name string, written, total int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if written != total && written-s.lastUploadReport < (2<<20) && s.state == "uploading" {
+		return
+	}
+	s.lastUploadReport = written
+	s.busy = true
+	s.state = "uploading"
+	if total > 0 {
+		pct := (written * 100) / total
+		if pct > 100 {
+			pct = 100
+		}
+		s.statusText = fmt.Sprintf("Загружаю %s: %d / %d МиБ (%d%%)", name, written>>20, total>>20, pct)
+	} else {
+		s.statusText = fmt.Sprintf("Загружаю %s: %d МиБ", name, written>>20)
+	}
+	s.errMsg = ""
+	s.seq++
+}
+
+// ResetUploadProgress clears throttling state before a new upload starts.
+func (s *StateStore) ResetUploadProgress(name string) {
+	s.mu.Lock()
+	s.lastUploadReport = 0
+	s.busy = true
+	s.state = "uploading"
+	s.statusText = fmt.Sprintf("Загружаю модель %s…", name)
+	s.errMsg = ""
+	s.seq++
+	s.mu.Unlock()
 }
 
 // AttachTrust connects a TrustStore so snapshots reflect pairing and trusted counts.
@@ -121,8 +196,11 @@ func (s *StateStore) SetStatus(state, text string) {
 	s.mu.Lock()
 	s.state = state
 	s.statusText = text
+	s.busy = state == "generating" || state == "uploading" || state == "loading"
 	if state == "error" {
 		s.errMsg = text
+	} else if state == "idle" || state == "loading" || state == "uploading" {
+		s.errMsg = ""
 	}
 	s.seq++
 	s.mu.Unlock()
@@ -133,8 +211,14 @@ func (s *StateStore) SetReady(addr, key string) {
 	s.mu.Lock()
 	s.address = addr
 	s.key = key
-	s.state = "idle"
-	s.statusText = "Жду задание"
+	s.busy = false
+	if s.modelLoaded {
+		s.state = "idle"
+		s.statusText = "Жду задание"
+	} else {
+		s.state = "needs_model"
+		s.statusText = "Нет модели · отправьте GGUF: xbox model push model.gguf"
+	}
 	s.errMsg = ""
 	s.seq++
 	s.mu.Unlock()
@@ -316,9 +400,15 @@ func (s *StateStore) Snapshot() Snapshot {
 	}
 
 	usedMiB, limitMiB := s.memoryMiBLocked()
+	modelLabel := s.modelName
+	if modelLabel == "" {
+		modelLabel = ModelName
+	}
 	snap := Snapshot{
 		Version:         Version,
-		Model:           ModelName,
+		Model:           modelLabel,
+		ActiveModelFile: s.activeModelFile,
+		ModelLoaded:     s.modelLoaded,
 		Seq:             s.seq,
 		CodeSeq:         s.codeSeq,
 		Address:         s.address,
@@ -352,6 +442,8 @@ func (s *StateStore) Status() StatusResponse {
 	return StatusResponse{
 		Version:         snap.Version,
 		Model:           snap.Model,
+		ActiveModelFile: snap.ActiveModelFile,
+		ModelLoaded:     snap.ModelLoaded,
 		Address:         snap.Address,
 		State:           snap.State,
 		StatusText:      snap.StatusText,

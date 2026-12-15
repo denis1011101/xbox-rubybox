@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	Version        = "0.2.0.0"
+	Version        = "0.3.0.0"
 	ModelName      = "Qwen2.5-Coder-0.5B-Instruct Q4_K_M"
 	PairTTL        = 90 * time.Second
 	MaxTrusted     = 16

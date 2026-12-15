@@ -14,7 +14,7 @@
   <ItemGroup>
     <ApplicationDefinition Include="App.xaml" /><Compile Include="App.xaml.cs" /><Compile Include="Dashboard.cs" /><Compile Include="RubyHighlighter.cs" />
     <AppxManifest Include="Package.appxmanifest" /><Content Include="Assets\*.png" />
-    <Content Include="rubybox.dll;model.gguf;model-license.txt;llama-license.txt"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="rubybox.dll;model-license.txt;llama-license.txt"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
     <PackageReference Include="Microsoft.NETCore.UniversalWindowsPlatform" Version="6.2.14" />
   </ItemGroup>
   <Import Project="$(MSBuildExtensionsPath32)\Microsoft\WindowsXaml\v$(VisualStudioVersion)\Microsoft.Windows.UI.Xaml.CSharp.targets" />

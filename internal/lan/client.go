@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base32"
@@ -14,6 +15,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -185,6 +188,8 @@ func AskStream(ctx context.Context, cfg AuthConfig, task string, onDelta func(st
 			}, nil
 		case "error":
 			switch ev.Code {
+			case "no_model":
+				return StreamStats{}, ErrNoModel
 			case "too_long":
 				return StreamStats{}, ErrTooLong
 			case "incomplete":
@@ -448,4 +453,205 @@ func (p *PairSession) Poll(ctx context.Context) (PairResult, error) {
 		DeviceID: out.DeviceID,
 		Token:    out.Token,
 	}, nil
+}
+
+// ListModels queries GET /models on the authenticated Xbox server.
+func ListModels(ctx context.Context, cfg AuthConfig) (ModelListResponse, error) {
+	addr, bearer, verify, err := cfg.validated()
+	if err != nil {
+		return ModelListResponse{}, err
+	}
+	client := newPinnedClient(verify, 10*time.Second)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+"/models", nil)
+	if err != nil {
+		return ModelListResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := client.Do(req)
+	if err != nil {
+		return ModelListResponse{}, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	if err != nil {
+		return ModelListResponse{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return ModelListResponse{}, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(data)))
+	}
+	var out ModelListResponse
+	if err := json.Unmarshal(data, &out); err != nil {
+		return ModelListResponse{}, err
+	}
+	return out, nil
+}
+
+type progressReader struct {
+	r          io.Reader
+	total      int64
+	read       int64
+	onProgress func(sent, total int64)
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.read += int64(n)
+		if p.onProgress != nil {
+			p.onProgress(p.read, p.total)
+		}
+	}
+	return n, err
+}
+
+// UploadModel verifies a local GGUF file, computes its SHA-256, and streams it
+// over pinned TLS 1.3 to PUT /models/<remoteName> on Xbox.
+func UploadModel(ctx context.Context, cfg AuthConfig, localPath, remoteName string, activate bool, onProgress func(sent, total int64)) (ModelInfo, error) {
+	addr, bearer, verify, err := cfg.validated()
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	if remoteName == "" {
+		remoteName = filepath.Base(localPath)
+	}
+	cleanName, err := ValidateModelName(remoteName)
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	fi, err := os.Stat(localPath)
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	if fi.IsDir() || fi.Size() < minModelBytes {
+		return ModelInfo{}, ErrInvalidModel
+	}
+	if fi.Size() > MaxModelBytes {
+		return ModelInfo{}, ErrModelTooBig
+	}
+
+	// Verify GGUF magic header and compute SHA-256 locally before uploading.
+	f, err := os.Open(localPath)
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil || string(magic[:]) != "GGUF" {
+		_ = f.Close()
+		return ModelInfo{}, ErrInvalidModel
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return ModelInfo{}, err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		_ = f.Close()
+		return ModelInfo{}, err
+	}
+	sumHex := hex.EncodeToString(h.Sum(nil))
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return ModelInfo{}, err
+	}
+	defer f.Close()
+
+	client := newPinnedClient(verify, 25*time.Minute)
+	body := &progressReader{r: f, total: fi.Size(), onProgress: onProgress}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "https://"+addr+"/models/"+cleanName, body)
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	req.ContentLength = fi.Size()
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Model-SHA256", sumHex)
+	if !activate {
+		req.Header.Set("X-Model-Activate", "false")
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return ModelInfo{}, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(data)))
+	}
+	var out ModelInfo
+	if err := json.Unmarshal(data, &out); err != nil {
+		return ModelInfo{}, err
+	}
+	return out, nil
+}
+
+// SelectModel activates an already-stored GGUF model on Xbox.
+func SelectModel(ctx context.Context, cfg AuthConfig, name string) (ModelInfo, error) {
+	addr, bearer, verify, err := cfg.validated()
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	cleanName, err := ValidateModelName(name)
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	client := newPinnedClient(verify, 2*time.Minute)
+	payload, _ := json.Marshal(modelSelectRequest{Name: cleanName})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/models/select", bytes.NewReader(payload))
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return ModelInfo{}, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(data)))
+	}
+	var out ModelInfo
+	if err := json.Unmarshal(data, &out); err != nil {
+		return ModelInfo{}, err
+	}
+	return out, nil
+}
+
+// DeleteModel removes a stored GGUF model from Xbox LocalFolder.
+func DeleteModel(ctx context.Context, cfg AuthConfig, name string) error {
+	addr, bearer, verify, err := cfg.validated()
+	if err != nil {
+		return err
+	}
+	cleanName, err := ValidateModelName(name)
+	if err != nil {
+		return err
+	}
+	client := newPinnedClient(verify, 30*time.Second)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "https://"+addr+"/models/"+cleanName, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(data)))
+	}
+	return nil
 }

@@ -25,7 +25,7 @@ jobs:
           msystem: UCRT64
           install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-ninja
           path-type: inherit
-      - name: Build signed RubyBox with verified local weights
+      - name: Build slim signed RubyBox (x64, external GGUF)
         shell: powershell
         run: |
           $env:Path = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;$env:Path"
@@ -34,10 +34,10 @@ jobs:
         with:
           name: Xbox-RubyBox-x64
           retention-days: 7
-          compression-level: 0
+          compression-level: 6
           path: |
             AppPackages/**/*_Test/*.msix
             AppPackages/**/*_Test/*.appx
-            AppPackages/**/*_Test/Dependencies/**/*.appx
-            AppPackages/**/*_Test/Dependencies/**/*.msix
+            AppPackages/**/*_Test/Dependencies/x64/*.appx
+            AppPackages/**/*_Test/Dependencies/x64/*.msix
           if-no-files-found: error

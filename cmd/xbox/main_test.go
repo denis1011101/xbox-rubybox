@@ -144,3 +144,109 @@ func TestXboxCLIPairStatusStreamStdinAndRevoke(t *testing.T) {
 		t.Fatalf("expected 0 trusted devices on Xbox after revoke, got %d", ts.TrustedCount())
 	}
 }
+
+func TestXboxCLIModelPushListUseRm(t *testing.T) {
+	t.Setenv("RUBYBOX_KEY", "")
+	stateDir := t.TempDir()
+	cert, key, err := lan.LoadOrCreateIdentity(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, err := lan.NewTrustStore(stateDir, cert.Certificate[0], key[16:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms, err := lan.NewModelStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := lan.NewStateStore()
+	st.AttachTrust(ts)
+	st.SetNeedsModel()
+	s := httptest.NewUnstartedServer(lan.NewHandlerWithModels(ts, st, ms, nil, func(ctx context.Context, task string, onDelta func(string, int) error) (lan.StreamStats, error) {
+		return lan.StreamStats{}, lan.ErrNoModel
+	}))
+	s.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
+	s.StartTLS()
+	defer s.Close()
+	st.SetReady(s.Listener.Addr().String(), key)
+
+	host, port, _ := net.SplitHostPort(s.Listener.Addr().String())
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	// Pair first
+	go func() {
+		for range 40 {
+			if p := ts.PendingSnapshot(); p != nil {
+				_, _ = ts.ApprovePairing(p.ID)
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"--config", cfgPath, "--port", port, "pair", host}, os.Stdin, &out, &errBuf, false, false); code != 0 {
+		t.Fatalf("pair failed: %d %s", code, errBuf.String())
+	}
+
+	// Create two tiny valid GGUF files
+	srcDir := t.TempDir()
+	mkGGUF := func(name string) string {
+		p := filepath.Join(srcDir, name)
+		data := append([]byte("GGUF"), bytes.Repeat([]byte{0x11}, 2048)...)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	f1 := mkGGUF("qwen1.gguf")
+	f2 := mkGGUF("qwen2.gguf")
+
+	// xbox model push
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "model", "push", f1}, os.Stdin, &out, &errBuf, false, false); code != 0 {
+		t.Fatalf("model push f1 exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "qwen1.gguf") {
+		t.Fatalf("unexpected push output: %q", out.String())
+	}
+
+	// push second with --no-activate
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "model", "push", f2, "--no-activate"}, os.Stdin, &out, &errBuf, false, false); code != 0 {
+		t.Fatalf("model push f2 exit=%d stderr=%s", code, errBuf.String())
+	}
+
+	// xbox models --json
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "models", "--json"}, os.Stdin, &out, &errBuf, false, false); code != 0 {
+		t.Fatalf("models list exit=%d stderr=%s", code, errBuf.String())
+	}
+	var list lan.ModelListResponse
+	if err := json.Unmarshal(out.Bytes(), &list); err != nil || len(list.Models) != 2 || list.Active != "qwen1.gguf" {
+		t.Fatalf("unexpected models json: %+v (%v)", list, err)
+	}
+
+	// xbox model use qwen2.gguf
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "model", "use", "qwen2.gguf"}, os.Stdin, &out, &errBuf, false, false); code != 0 {
+		t.Fatalf("model use exit=%d stderr=%s", code, errBuf.String())
+	}
+	if ms.ActiveName() != "qwen2.gguf" {
+		t.Fatalf("active=%q want qwen2.gguf", ms.ActiveName())
+	}
+
+	// xbox model rm qwen1.gguf
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "model", "rm", "qwen1.gguf"}, os.Stdin, &out, &errBuf, false, false); code != 0 {
+		t.Fatalf("model rm exit=%d stderr=%s", code, errBuf.String())
+	}
+	if list2, _ := ms.List(); len(list2.Models) != 1 {
+		t.Fatalf("expected 1 model remaining, got %d", len(list2.Models))
+	}
+}

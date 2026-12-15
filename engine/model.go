@@ -18,7 +18,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -31,6 +33,8 @@ const (
 	outputLimit = 384
 )
 
+var backendOnce sync.Once
+
 // Only the request holding the server's single inference slot may use this context.
 type model struct {
 	weights *C.struct_llama_model
@@ -38,7 +42,9 @@ type model struct {
 }
 
 func load(path string) (*model, error) {
-	C.llama_backend_init()
+	backendOnce.Do(func() {
+		C.llama_backend_init()
+	})
 	name := C.CString(path)
 	defer C.free(unsafe.Pointer(name))
 	params := C.llama_model_default_params()
@@ -46,7 +52,7 @@ func load(path string) (*model, error) {
 	params.use_mmap = false
 	weights := C.llama_model_load_from_file(name, params)
 	if weights == nil {
-		return nil, errors.New("не удалось загрузить model.gguf")
+		return nil, fmt.Errorf("не удалось загрузить %s", filepath.Base(path))
 	}
 	cp := C.llama_context_default_params()
 	cp.n_ctx = contextSize
@@ -57,9 +63,28 @@ func load(path string) (*model, error) {
 	ctx := C.llama_init_from_model(weights, cp)
 	if ctx == nil {
 		C.llama_model_free(weights)
-		return nil, errors.New("не удалось выделить контекст Qwen")
+		return nil, fmt.Errorf("не удалось выделить контекст для %s", filepath.Base(path))
 	}
 	return &model{weights, ctx}, nil
+}
+
+func (m *model) description(filename string) string {
+	var buf [128]C.char
+	n := int(C.llama_model_desc(m.weights, &buf[0], C.size_t(len(buf))))
+	base := strings.TrimSuffix(filepath.Base(filename), filepath.Ext(filename))
+	if n > 0 {
+		desc := strings.TrimSpace(C.GoStringN(&buf[0], C.int(n)))
+		if desc != "" && base != "" && !strings.EqualFold(base, "model") {
+			return base + " · " + desc
+		}
+		if desc != "" {
+			return desc
+		}
+	}
+	if base != "" {
+		return base
+	}
+	return lan.ModelName
 }
 
 func (m *model) generate(ctx context.Context, task string) (string, error) {
@@ -169,7 +194,15 @@ func (m *model) generateStream(ctx context.Context, task string, onDelta func(te
 }
 
 func (m *model) close() {
-	C.llama_free(m.ctx)
-	C.llama_model_free(m.weights)
-	C.llama_backend_free()
+	if m == nil {
+		return
+	}
+	if m.ctx != nil {
+		C.llama_free(m.ctx)
+		m.ctx = nil
+	}
+	if m.weights != nil {
+		C.llama_model_free(m.weights)
+		m.weights = nil
+	}
 }

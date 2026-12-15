@@ -44,6 +44,10 @@ func printUsage(w io.Writer) {
   xbox < task.txt > draft.rb        Прочитать задачу из stdin, сохранить чистый Ruby-код в файл
   xbox pair <IP> [--name ИМЯ]       Безопасное сопряжение с подтверждением кода на Xbox
   xbox status [--json]              Статус Xbox, модели, памяти и последней генерации
+  xbox model list [--json]          Список GGUF-моделей в LocalFolder на Xbox (алиас: models)
+  xbox model push <file.gguf>       Загрузить GGUF-модель на Xbox по LAN (один раз)
+  xbox model use <name.gguf>        Переключить активную модель на Xbox без пересборки
+  xbox model rm <name.gguf>         Удалить модель из LocalFolder на Xbox
   xbox devices [--json]             Список доверенных ПК на Xbox
   xbox revoke [--all|--id ID|--local-only]  Отозвать доверие ПК (алиас: unpair)
 
@@ -134,6 +138,10 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer, stdoutIsTTY, s
 			return cmdPair(opts, rest[1:], stderr)
 		case "status":
 			return cmdStatus(opts, rest[1:], stdout, stderr)
+		case "model":
+			return cmdModel(opts, rest[1:], stdout, stderr, stderrIsTTY)
+		case "models":
+			return cmdModelList(opts, rest[1:], stdout, stderr)
 		case "devices":
 			return cmdDevices(opts, rest[1:], stdout, stderr)
 		case "revoke", "unpair":
@@ -323,7 +331,11 @@ func cmdStatus(opts cliOptions, args []string, stdout, stderr io.Writer) int {
 		busyStr = "выполняет задачу"
 	}
 	fmt.Fprintf(stdout, "Xbox RubyBox %s (%s)\n", st.Version, st.Address)
-	fmt.Fprintf(stdout, "  Модель:         %s\n", st.Model)
+	if st.ActiveModelFile != "" && st.ActiveModelFile != st.Model {
+		fmt.Fprintf(stdout, "  Модель:         %s (%s)\n", st.Model, st.ActiveModelFile)
+	} else {
+		fmt.Fprintf(stdout, "  Модель:         %s\n", st.Model)
+	}
 	fmt.Fprintf(stdout, "  Состояние:      %s (%s)\n", st.StatusText, busyStr)
 	fmt.Fprintf(stdout, "  Память:         %d / %d МиБ\n", st.MemoryMiB, st.MemoryLimitMiB)
 	fmt.Fprintf(stdout, "  Доверенные ПК:  %d\n", st.TrustedDevices)
@@ -443,6 +455,217 @@ func cmdRevoke(opts cliOptions, args []string, stderr io.Writer) int {
 	} else {
 		fmt.Fprintf(stderr, "Доверие отозвано (%d).\n", n)
 	}
+	return 0
+}
+
+func cmdModel(opts cliOptions, args []string, stdout, stderr io.Writer, stderrIsTTY bool) int {
+	if len(args) == 0 {
+		return cmdModelList(opts, nil, stdout, stderr)
+	}
+	switch args[0] {
+	case "list", "ls":
+		return cmdModelList(opts, args[1:], stdout, stderr)
+	case "push", "upload":
+		return cmdModelPush(opts, args[1:], stdout, stderr, stderrIsTTY)
+	case "use", "select":
+		return cmdModelUse(opts, args[1:], stdout, stderr)
+	case "rm", "remove", "delete":
+		return cmdModelRemove(opts, args[1:], stderr)
+	case "help", "-h", "--help":
+		fmt.Fprintln(stdout, `Использование:
+  xbox model list [--json]
+  xbox model push <путь/к/model.gguf> [--name ИМЯ.gguf] [--no-activate]
+  xbox model use <ИМЯ.gguf>
+  xbox model rm <ИМЯ.gguf>`)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "xbox model: неизвестная подкоманда %s (list, push, use, rm)\n", args[0])
+		return 2
+	}
+}
+
+func cmdModelList(opts cliOptions, args []string, stdout, stderr io.Writer) int {
+	asJSON := opts.JSON
+	for _, a := range args {
+		if a == "--json" {
+			asJSON = true
+		} else {
+			fmt.Fprintf(stderr, "xbox model list: неизвестный аргумент %s\n", a)
+			return 2
+		}
+	}
+	auth, _, err := client.ResolveAuth(opts.ConfigPath, opts.Host, opts.Port, os.Getenv("RUBYBOX_KEY"))
+	if err != nil {
+		fmt.Fprintf(stderr, "xbox model list: %v\n", err)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := lan.ListModels(ctx, auth)
+	if err != nil {
+		fmt.Fprintf(stderr, "xbox model list: %v\n", lan.RedactSecrets(err.Error(), auth.Token, auth.Key))
+		return 1
+	}
+	if asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+		return 0
+	}
+	if !res.Available {
+		fmt.Fprintln(stdout, "Хранилище моделей LocalFolder не настроено на этом сервере.")
+		return 0
+	}
+	if len(res.Models) == 0 {
+		fmt.Fprintln(stdout, "На Xbox пока нет загруженных моделей. Отправьте GGUF: xbox model push model.gguf")
+		return 0
+	}
+	for _, m := range res.Models {
+		mark := "  "
+		if m.Active {
+			mark = "* "
+		}
+		sha := ""
+		if len(m.SHA256) >= 12 {
+			sha = "  sha256:" + m.SHA256[:12]
+		}
+		fmt.Fprintf(stdout, "%s%-40s  %6.1f МиБ%s\n", mark, m.Name, float64(m.SizeBytes)/(1024*1024), sha)
+	}
+	return 0
+}
+
+func cmdModelPush(opts cliOptions, args []string, stdout, stderr io.Writer, stderrIsTTY bool) int {
+	var localPath, remoteName string
+	activate := true
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--no-activate":
+			activate = false
+		case a == "--name":
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "xbox model push: --name требует имя файла .gguf")
+				return 2
+			}
+			i++
+			remoteName = args[i]
+		case strings.HasPrefix(a, "--name="):
+			remoteName = strings.TrimPrefix(a, "--name=")
+		case strings.HasPrefix(a, "-"):
+			fmt.Fprintf(stderr, "xbox model push: неизвестный флаг %s\n", a)
+			return 2
+		default:
+			if localPath == "" {
+				localPath = a
+			} else {
+				fmt.Fprintf(stderr, "xbox model push: лишний аргумент %s\n", a)
+				return 2
+			}
+		}
+	}
+	if localPath == "" {
+		fmt.Fprintln(stderr, "использование: xbox model push <путь/к/model.gguf> [--name ИМЯ.gguf] [--no-activate]")
+		return 2
+	}
+	auth, _, err := client.ResolveAuth(opts.ConfigPath, opts.Host, opts.Port, os.Getenv("RUBYBOX_KEY"))
+	if err != nil {
+		fmt.Fprintf(stderr, "xbox model push: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	fmt.Fprintf(stderr, "Проверка GGUF и расчёт SHA-256 для %s…\n", localPath)
+	started := time.Now()
+	var lastPrint time.Time
+	var printedProgress bool
+
+	info, err := lan.UploadModel(ctx, auth, localPath, remoteName, activate, func(sent, total int64) {
+		now := time.Now()
+		if sent < total && now.Sub(lastPrint) < 300*time.Millisecond {
+			return
+		}
+		lastPrint = now
+		printedProgress = true
+		pct := int64(0)
+		if total > 0 {
+			pct = (sent * 100) / total
+		}
+		elapsed := now.Sub(started).Seconds()
+		speed := 0.0
+		if elapsed > 0.05 {
+			speed = (float64(sent) / (1024 * 1024)) / elapsed
+		}
+		if stderrIsTTY {
+			fmt.Fprintf(stderr, "\rПередача на Xbox: %3d%%  (%.1f / %.1f МиБ · %.1f МиБ/с)   ",
+				pct, float64(sent)/(1024*1024), float64(total)/(1024*1024), speed)
+		}
+	})
+	if printedProgress && stderrIsTTY {
+		fmt.Fprintln(stderr)
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			fmt.Fprintln(stderr, "xbox model push: загрузка отменена.")
+			return 130
+		}
+		fmt.Fprintf(stderr, "xbox model push: %v\n", lan.RedactSecrets(err.Error(), auth.Token, auth.Key))
+		return 1
+	}
+	stateMsg := "сохранена в LocalFolder"
+	if info.Active {
+		stateMsg = "загружена и активирована"
+	}
+	shaShort := info.SHA256
+	if len(shaShort) > 12 {
+		shaShort = shaShort[:12]
+	}
+	fmt.Fprintf(stdout, "Модель %s %s (%.1f МиБ, sha256:%s)\n", info.Name, stateMsg, float64(info.SizeBytes)/(1024*1024), shaShort)
+	return 0
+}
+
+func cmdModelUse(opts cliOptions, args []string, stdout, stderr io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprintln(stderr, "использование: xbox model use <ИМЯ.gguf>")
+		return 2
+	}
+	auth, _, err := client.ResolveAuth(opts.ConfigPath, opts.Host, opts.Port, os.Getenv("RUBYBOX_KEY"))
+	if err != nil {
+		fmt.Fprintf(stderr, "xbox model use: %v\n", err)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	info, err := lan.SelectModel(ctx, auth, args[0])
+	if err != nil {
+		fmt.Fprintf(stderr, "xbox model use: %v\n", lan.RedactSecrets(err.Error(), auth.Token, auth.Key))
+		return 1
+	}
+	fmt.Fprintf(stdout, "Активная модель на Xbox: %s (%.1f МиБ)\n", info.Name, float64(info.SizeBytes)/(1024*1024))
+	return 0
+}
+
+func cmdModelRemove(opts cliOptions, args []string, stderr io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprintln(stderr, "использование: xbox model rm <ИМЯ.gguf>")
+		return 2
+	}
+	auth, _, err := client.ResolveAuth(opts.ConfigPath, opts.Host, opts.Port, os.Getenv("RUBYBOX_KEY"))
+	if err != nil {
+		fmt.Fprintf(stderr, "xbox model rm: %v\n", err)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := lan.DeleteModel(ctx, auth, args[0]); err != nil {
+		fmt.Fprintf(stderr, "xbox model rm: %v\n", lan.RedactSecrets(err.Error(), auth.Token, auth.Key))
+		return 1
+	}
+	fmt.Fprintf(stderr, "Модель %s удалена из LocalFolder на Xbox.\n", args[0])
 	return 0
 }
 
@@ -621,6 +844,9 @@ func handleReplCommand(line string, opts cliOptions, auth lan.AuthConfig, lastCo
 		return false
 	case "/status":
 		_ = cmdStatus(opts, nil, stderr, stderr)
+		return false
+	case "/models":
+		_ = cmdModelList(opts, nil, stderr, stderr)
 		return false
 	case "/devices":
 		_ = cmdDevices(opts, nil, stderr, stderr)

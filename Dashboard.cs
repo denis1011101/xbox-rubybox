@@ -53,6 +53,7 @@ namespace RubyBox {
 
         readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
 
+        readonly TextBlock modelNameText;
         readonly TextBlock statusBadgeText;
         readonly Border statusBadge;
         readonly TextBlock addressText;
@@ -114,12 +115,13 @@ namespace RubyBox {
                 Foreground = AccentCoral,
                 VerticalAlignment = VerticalAlignment.Center
             });
-            leftHeader.Children.Add(new TextBlock {
-                Text = "Qwen2.5-Coder 0.5B",
+            modelNameText = new TextBlock {
+                Text = "Загрузка…",
                 FontSize = 20,
                 Foreground = TextMuted,
                 VerticalAlignment = VerticalAlignment.Center
-            });
+            };
+            leftHeader.Children.Add(modelNameText);
             statusBadgeText = new TextBlock { Text = "Запуск…", FontSize = 18, Foreground = BgMain };
             statusBadge = new Border {
                 Background = AccentSky,
@@ -517,6 +519,8 @@ namespace RubyBox {
             if (!JsonObject.TryParse(raw, out snap)) return;
 
             string addr = GetString(snap, "address");
+            string modelLabel = GetString(snap, "model");
+            bool modelLoaded = GetBool(snap, "model_loaded");
             string key = GetString(snap, "key");
             bool keyHidden = GetBool(snap, "key_hidden");
             string connectedClient = GetString(snap, "connected_client");
@@ -532,6 +536,7 @@ namespace RubyBox {
             ulong codeSeq = (ulong)GetNumber(snap, "code_seq");
 
             if (!string.IsNullOrEmpty(addr)) addressText.Text = addr;
+            if (!string.IsNullOrEmpty(modelLabel)) modelNameText.Text = modelLabel;
 
             // Hide key automatically as soon as a client connects.
             if (keyHidden && !lastKeyHidden) {
@@ -568,11 +573,11 @@ namespace RubyBox {
             }
 
             statusBadgeText.Text = string.IsNullOrEmpty(statusTxt) ? state : statusTxt;
-            if (state == "generating") {
+            if (state == "generating" || state == "uploading") {
                 statusBadge.Background = AccentSky;
             } else if (state == "done" || state == "idle") {
                 statusBadge.Background = AccentMint;
-            } else if (state == "cancelled") {
+            } else if (state == "cancelled" || state == "needs_model" || state == "loading") {
                 statusBadge.Background = AccentAmber;
             } else if (state == "error") {
                 statusBadge.Background = AccentCoral;
@@ -600,6 +605,13 @@ namespace RubyBox {
 
             if (!string.IsNullOrEmpty(task)) {
                 taskText.Text = task;
+            } else if (!modelLoaded && state == "needs_model") {
+                string ipOnly = string.IsNullOrEmpty(addr) ? "<IP>" : addr.Split(':')[0];
+                taskText.Text = $"Модель GGUF ещё не загружена. На ПК выполни: xbox pair {ipOnly}  и  xbox model push model.gguf";
+            } else if (state == "uploading") {
+                taskText.Text = statusTxt;
+            } else if (modelLoaded) {
+                taskText.Text = "Отправь задачу с ПК: xbox 'Напиши метод square(n) на Ruby'";
             }
 
             bool nowGenerating = state == "generating";

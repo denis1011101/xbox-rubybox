@@ -66,10 +66,12 @@ type StreamGenerate func(ctx context.Context, task string, onDelta func(text str
 
 // ServerOptions configures ServeStream.
 type ServerOptions struct {
-	StateDir string
-	State    *StateStore
-	OnTrust  func(*TrustStore)
-	OnReady  func(addr, key string)
+	StateDir       string
+	State          *StateStore
+	Models         *ModelStore
+	ModelActivator ModelActivator
+	OnTrust        func(*TrustStore)
+	OnReady        func(addr, key string)
 }
 
 func local(ip string) bool {
@@ -171,6 +173,8 @@ func writeJSONResponse(w http.ResponseWriter, status int, v any) {
 
 func errorCode(err error) string {
 	switch {
+	case errors.Is(err, ErrNoModel):
+		return "no_model"
 	case errors.Is(err, ErrTooLong):
 		return "too_long"
 	case errors.Is(err, ErrIncomplete):
@@ -182,9 +186,14 @@ func errorCode(err error) string {
 	}
 }
 
-// NewHandler creates the full RubyBox HTTP handler supporting legacy POST /ruby,
-// streaming POST /ruby/stream, GET /status, pairing confirmation, and device revocation.
+// NewHandler creates the RubyBox HTTP handler without model upload endpoints.
 func NewHandler(trust *TrustStore, state *StateStore, generate StreamGenerate) http.Handler {
+	return NewHandlerWithModels(trust, state, nil, nil, generate)
+}
+
+// NewHandlerWithModels creates the full RubyBox HTTP handler including
+// persistent GGUF model upload, listing, selection, and deletion.
+func NewHandlerWithModels(trust *TrustStore, state *StateStore, models *ModelStore, activator ModelActivator, generate StreamGenerate) http.Handler {
 	active := make(chan struct{}, 1)
 	if state == nil {
 		state = NewStateStore()
@@ -237,6 +246,24 @@ func NewHandler(trust *TrustStore, state *StateStore, generate StreamGenerate) h
 			writeJSONResponse(w, http.StatusOK, map[string]any{"revoked": count})
 			return
 
+		case r.Method == http.MethodGet && r.URL.Path == "/models":
+			handleModelsList(w, models)
+			return
+
+		case r.Method == http.MethodPost && r.URL.Path == "/models/select":
+			handleModelSelect(w, r, active, state, models, activator)
+			return
+
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/models/"):
+			name := strings.TrimPrefix(r.URL.Path, "/models/")
+			handleModelUpload(w, r, active, state, models, activator, name)
+			return
+
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/models/"):
+			name := strings.TrimPrefix(r.URL.Path, "/models/")
+			handleModelDelete(w, active, state, models, activator, name)
+			return
+
 		case r.Method == http.MethodPost && (r.URL.Path == "/ruby" || r.URL.Path == "/ruby/stream"):
 			streamMode := r.URL.Path == "/ruby/stream" || strings.Contains(r.Header.Get("Accept"), "application/x-ndjson")
 			handleRuby(w, r, active, state, generate, clientName, streamMode)
@@ -247,6 +274,249 @@ func NewHandler(trust *TrustStore, state *StateStore, generate StreamGenerate) h
 			return
 		}
 	})
+}
+
+type modelSelectRequest struct {
+	Name string `json:"name"`
+}
+
+func handleModelsList(w http.ResponseWriter, models *ModelStore) {
+	if models == nil || !models.Available() {
+		writeJSONResponse(w, http.StatusOK, ModelListResponse{Available: false, Models: []ModelInfo{}})
+		return
+	}
+	res, err := models.List()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, res)
+}
+
+func activateWithRollback(state *StateStore, models *ModelStore, activator ModelActivator, prevPath, prevName, newPath, newName string) (string, error) {
+	state.SetStatus("loading", "Загружаю модель "+newName+"…")
+	if activator == nil {
+		_ = models.SetActive(newName)
+		state.SetModel(newName, newName, true)
+		state.SetStatus("idle", "Жду задание")
+		return newName, nil
+	}
+	displayName, err := activator.ActivateModel(newPath, newName)
+	if err != nil {
+		// Try restoring the previous model so Xbox stays usable.
+		if prevPath != "" && prevPath != newPath {
+			if prevDisp, rerr := activator.ActivateModel(prevPath, prevName); rerr == nil {
+				_ = models.SetActive(prevName)
+				state.SetModel(prevDisp, prevName, true)
+				state.SetStatus("idle", "Жду задание")
+				return "", fmt.Errorf("не удалось загрузить %s (%v); возвращена модель %s", newName, err, prevName)
+			}
+		}
+		_ = models.ClearActive()
+		state.SetNeedsModel()
+		return "", err
+	}
+	_ = models.SetActive(newName)
+	if displayName == "" {
+		displayName = newName
+	}
+	state.SetModel(displayName, newName, true)
+	state.SetStatus("idle", "Жду задание")
+	return displayName, nil
+}
+
+func handleModelUpload(w http.ResponseWriter, r *http.Request, active chan struct{}, state *StateStore, models *ModelStore, activator ModelActivator, rawName string) {
+	if models == nil || !models.Available() {
+		http.Error(w, "хранилище моделей не настроено на этом сервере", http.StatusNotImplemented)
+		return
+	}
+	name, err := ValidateModelName(rawName)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	select {
+	case active <- struct{}{}:
+		defer func() { <-active }()
+	default:
+		http.Error(w, "Модель уже занята другим заданием", http.StatusTooManyRequests)
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(20 * time.Minute))
+	_ = rc.SetWriteDeadline(time.Now().Add(20 * time.Minute))
+
+	prevName := models.ActiveName()
+	activate := !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Model-Activate")), "false")
+	// On Xbox, filenames differing only by case can refer to the same file.
+	if !activate && strings.EqualFold(name, prevName) {
+		http.Error(w, "нельзя заменить активную модель с --no-activate, укажите другое имя через --name", http.StatusConflict)
+		return
+	}
+	var prevPath string
+	if prevName != "" {
+		prevPath, _, _ = models.PathFor(prevName)
+	}
+	prevSnap := state.Snapshot()
+	restoreStateOnErr := func() {
+		if prevSnap.ModelLoaded {
+			state.SetModel(prevSnap.Model, prevSnap.ActiveModelFile, true)
+			state.SetStatus("idle", "Жду задание")
+		} else {
+			state.SetNeedsModel()
+		}
+	}
+
+	state.ResetUploadProgress(name)
+	expectedSHA := r.Header.Get("X-Model-SHA256")
+	limitedBody := http.MaxBytesReader(w, r.Body, MaxModelBytes+1)
+
+	staged, err := models.StageStream(name, limitedBody, expectedSHA, r.ContentLength, func(written, total int64) {
+		state.SetUploadProgress(name, written, total)
+	})
+	if err != nil {
+		restoreStateOnErr()
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrModelTooBig) || strings.Contains(err.Error(), "request body too large") {
+			status = http.StatusRequestEntityTooLarge
+			err = ErrModelTooBig
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	defer staged.Discard()
+
+	if activate {
+		// Validate & load from staged temp path BEFORE replacing any existing file
+		// with the same name so rollback can cleanly restore the untouched original.
+		state.SetStatus("loading", "Загружаю модель "+name+"…")
+		displayName := name
+		// Activation changes the live model before the rename. On either failure
+		// restore the engine as well as the dashboard.
+		rollback := func(cause error, status int) {
+			if activator == nil {
+				restoreStateOnErr()
+			} else {
+				activator.UnloadModel()
+				if prevPath != "" {
+					if prevDisp, err := activator.ActivateModel(prevPath, prevName); err == nil {
+						state.SetModel(prevDisp, prevName, true)
+						state.SetStatus("idle", "Жду задание")
+						http.Error(w, fmt.Sprintf("%v — возвращена модель %s", cause, prevName), status)
+						return
+					}
+				}
+				_ = models.ClearActive()
+				state.SetNeedsModel()
+			}
+			http.Error(w, cause.Error(), status)
+		}
+		if activator != nil {
+			displayName, err = activator.ActivateModel(staged.TempPath, name)
+			if err != nil {
+				rollback(fmt.Errorf("не удалось загрузить %s (%w)", name, err), http.StatusUnprocessableEntity)
+				return
+			}
+		}
+		info, _, cerr := staged.Commit()
+		if cerr != nil {
+			rollback(cerr, http.StatusInternalServerError)
+			return
+		}
+		_ = models.SetActive(name)
+		if displayName == "" {
+			displayName = name
+		}
+		state.SetModel(displayName, name, true)
+		state.SetStatus("idle", "Жду задание")
+		info.Active = true
+		writeJSONResponse(w, http.StatusOK, info)
+		return
+	}
+
+	info, _, cerr := staged.Commit()
+	if cerr != nil {
+		restoreStateOnErr()
+		http.Error(w, cerr.Error(), http.StatusInternalServerError)
+		return
+	}
+	restoreStateOnErr()
+	writeJSONResponse(w, http.StatusOK, info)
+}
+
+func handleModelSelect(w http.ResponseWriter, r *http.Request, active chan struct{}, state *StateStore, models *ModelStore, activator ModelActivator) {
+	if models == nil || !models.Available() {
+		http.Error(w, "хранилище моделей не настроено на этом сервере", http.StatusNotImplemented)
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxPairBytes))
+	if err != nil {
+		http.Error(w, "запрос слишком большой", http.StatusRequestEntityTooLarge)
+		return
+	}
+	var req modelSelectRequest
+	if err := json.Unmarshal(data, &req); err != nil {
+		http.Error(w, "некорректный JSON", http.StatusBadRequest)
+		return
+	}
+	newPath, info, err := models.PathFor(req.Name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	select {
+	case active <- struct{}{}:
+		defer func() { <-active }()
+	default:
+		http.Error(w, "Модель уже занята другим заданием", http.StatusTooManyRequests)
+		return
+	}
+
+	prevName := models.ActiveName()
+	var prevPath string
+	if prevName != "" {
+		prevPath, _, _ = models.PathFor(prevName)
+	}
+	if _, err := activateWithRollback(state, models, activator, prevPath, prevName, newPath, info.Name); err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	info.Active = true
+	writeJSONResponse(w, http.StatusOK, info)
+}
+
+func handleModelDelete(w http.ResponseWriter, active chan struct{}, state *StateStore, models *ModelStore, activator ModelActivator, rawName string) {
+	if models == nil || !models.Available() {
+		http.Error(w, "хранилище моделей не настроено на этом сервере", http.StatusNotImplemented)
+		return
+	}
+	name, err := ValidateModelName(rawName)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	select {
+	case active <- struct{}{}:
+		defer func() { <-active }()
+	default:
+		http.Error(w, "Модель уже занята другим заданием", http.StatusTooManyRequests)
+		return
+	}
+
+	isActive := models.ActiveName() == name
+	if isActive && activator != nil {
+		activator.UnloadModel()
+	}
+	wasActive, err := models.Delete(name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	if wasActive || isActive {
+		state.SetNeedsModel()
+	}
+	writeJSONResponse(w, http.StatusOK, map[string]any{"deleted": name, "was_active": wasActive || isActive})
 }
 
 func handlePairStart(w http.ResponseWriter, r *http.Request, clientIP string, trust *TrustStore) {
@@ -381,6 +651,11 @@ func handleRuby(w http.ResponseWriter, r *http.Request, active chan struct{}, st
 			return nil
 		})
 		canceled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || r.Context().Err() != nil
+		if errors.Is(err, ErrNoModel) {
+			state.SetNeedsModel()
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		state.FinishTask(stats.Tokens, err, canceled)
 		if err != nil {
 			status := http.StatusInternalServerError
@@ -433,7 +708,12 @@ func handleRuby(w http.ResponseWriter, r *http.Request, active chan struct{}, st
 		return nil
 	})
 	canceled := writeFailed || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || r.Context().Err() != nil
-	finalStats := state.FinishTask(stats.Tokens, err, canceled)
+	var finalStats StreamStats
+	if errors.Is(err, ErrNoModel) {
+		state.SetNeedsModel()
+	} else {
+		finalStats = state.FinishTask(stats.Tokens, err, canceled)
+	}
 	if writeFailed {
 		return
 	}
@@ -487,12 +767,20 @@ func ServeStream(ip, port string, generate StreamGenerate, opts ServerOptions) e
 	}
 	defer ln.Close()
 
+	models := opts.Models
+	if models == nil && opts.StateDir != "" {
+		models, err = NewModelStore(opts.StateDir)
+		if err != nil {
+			return err
+		}
+	}
+
 	server := &http.Server{
-		Handler:        NewHandler(trust, state, generate),
-		ReadTimeout:    10 * time.Second,
-		WriteTimeout:   timeout + 20*time.Second,
-		IdleTimeout:    15 * time.Second,
-		MaxHeaderBytes: 8192,
+		Handler:           NewHandlerWithModels(trust, state, models, opts.ModelActivator, generate),
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      0,
+		IdleTimeout:       15 * time.Second,
+		MaxHeaderBytes:    8192,
 	}
 	addr := ln.Addr().String()
 	state.SetReady(addr, key)
