@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unsafe"
 
 	"rubybox/internal/lan"
@@ -62,6 +63,20 @@ func load(path string) (*model, error) {
 }
 
 func (m *model) generate(ctx context.Context, task string) (string, error) {
+	var out strings.Builder
+	_, err := m.generateStream(ctx, task, func(delta string, _ int) error {
+		if delta != "" {
+			out.WriteString(delta)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+func (m *model) generateStream(ctx context.Context, task string, onDelta func(text string, tokens int) error) (lan.StreamStats, error) {
 	// Start inside a Ruby code block so that the first generated token is code.
 	prompt := "<|im_start|>system\nYou are a Ruby programmer. Write only concise, correct Ruby code using the standard library. No explanation, tests or usage examples.<|im_end|>\n<|im_start|>user\n" + task + "<|im_end|>\n<|im_start|>assistant\n```ruby\n"
 	input := C.CString(prompt)
@@ -70,50 +85,87 @@ func (m *model) generate(ctx context.Context, task string) (string, error) {
 	tokens := make([]C.llama_token, contextSize-outputLimit)
 	n := int(C.llama_tokenize(vocab, input, C.int32_t(len(prompt)), &tokens[0], C.int32_t(len(tokens)), false, true))
 	if n <= 0 {
-		return "", lan.ErrTooLong
+		return lan.StreamStats{}, lan.ErrTooLong
 	}
 	C.llama_memory_clear(C.llama_get_memory(m.ctx), true)
 	sampler := C.llama_sampler_init_greedy()
 	defer C.llama_sampler_free(sampler)
-	for i := 0; i < n; i += batchSize {
-		if err := ctx.Err(); err != nil {
-			return "", err
+
+	started := time.Now()
+	makeStats := func(genTokens int) lan.StreamStats {
+		elapsed := time.Since(started)
+		var tps float64
+		if sec := elapsed.Seconds(); sec > 0.001 {
+			tps = float64(genTokens) / sec
 		}
-		if C.decode(m.ctx, &tokens[i], C.int(min(batchSize, n-i))) != 0 {
-			return "", errors.New("ошибка обработки задания")
+		return lan.StreamStats{
+			Tokens:    genTokens,
+			ElapsedMS: elapsed.Milliseconds(),
+			TokPerSec: tps,
 		}
 	}
-	var out strings.Builder
+
+	for i := 0; i < n; i += batchSize {
+		if err := ctx.Err(); err != nil {
+			return makeStats(0), err
+		}
+		if C.decode(m.ctx, &tokens[i], C.int(min(batchSize, n-i))) != 0 {
+			return makeStats(0), errors.New("ошибка обработки задания")
+		}
+	}
+
+	var filter lan.StreamFilter
 	var buf [512]C.char
+	generated := 0
+
+	emit := func(chunk string) error {
+		if onDelta == nil {
+			return nil
+		}
+		return onDelta(chunk, generated)
+	}
+
 	for i := 0; i < outputLimit; i++ {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return makeStats(generated), err
 		}
 		id := C.llama_sampler_sample(sampler, m.ctx, -1)
 		if C.llama_vocab_is_eog(vocab, id) {
-			return finish(out.String())
+			if err := filter.Finish(emit); err != nil {
+				return makeStats(generated), err
+			}
+			return makeStats(generated), nil
 		}
 		size := C.llama_token_to_piece(vocab, id, &buf[0], C.int32_t(len(buf)), 0, false)
 		if size < 0 {
-			return "", fmt.Errorf("не удалось декодировать токен %d", id)
+			return makeStats(generated), fmt.Errorf("не удалось декодировать токен %d", id)
 		}
-		out.WriteString(C.GoStringN(&buf[0], C.int(size)))
-		if code, _, closed := strings.Cut(out.String(), "\n```"); closed {
-			return finish(code)
+		generated++
+		raw := C.GoBytes(unsafe.Pointer(&buf[0]), C.int(size))
+		emittedAny := false
+		closed, err := filter.Feed(raw, func(chunk string) error {
+			emittedAny = true
+			return emit(chunk)
+		})
+		if err != nil {
+			return makeStats(generated), err
+		}
+		if !emittedAny && onDelta != nil {
+			if err := onDelta("", generated); err != nil {
+				return makeStats(generated), err
+			}
+		}
+		if closed {
+			if err := filter.Finish(emit); err != nil {
+				return makeStats(generated), err
+			}
+			return makeStats(generated), nil
 		}
 		if C.decode(m.ctx, &id, 1) != 0 {
-			return "", errors.New("ошибка генерации")
+			return makeStats(generated), errors.New("ошибка генерации")
 		}
 	}
-	return "", lan.ErrIncomplete
-}
-
-func finish(s string) (string, error) {
-	s = strings.TrimSpace(s)
-	if s == "" || strings.ContainsAny(s, "\x00\x1b") {
-		return "", lan.ErrIncomplete
-	}
-	return s, nil
+	return makeStats(generated), lan.ErrIncomplete
 }
 
 func (m *model) close() {

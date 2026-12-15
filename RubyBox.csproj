@@ -12,7 +12,7 @@
     <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath><PlatformTarget>x64</PlatformTarget>
   </PropertyGroup>
   <ItemGroup>
-    <ApplicationDefinition Include="App.xaml" /><Compile Include="App.xaml.cs" /><Compile Include="Dashboard.cs" />
+    <ApplicationDefinition Include="App.xaml" /><Compile Include="App.xaml.cs" /><Compile Include="Dashboard.cs" /><Compile Include="RubyHighlighter.cs" />
     <AppxManifest Include="Package.appxmanifest" /><Content Include="Assets\*.png" />
     <Content Include="rubybox.dll;model.gguf;model-license.txt;llama-license.txt"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
     <PackageReference Include="Microsoft.NETCore.UniversalWindowsPlatform" Version="6.2.14" />

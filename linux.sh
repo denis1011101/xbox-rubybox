@@ -24,7 +24,10 @@ export CGO_ENABLED=1
 export CGO_CFLAGS="\"-I$src/include\" \"-I$src/ggml/include\""
 export CGO_LDFLAGS="\"-L$PWD/build/linux/src\" \"-L$PWD/build/linux/ggml/src\""
 export RUBYBOX_TEST_MODEL="$PWD/model.gguf"
+go test -race -count=1 ./internal/... ./ask ./cmd/...
 go test -count=1 -tags llama ./engine
 go build -tags llama -o build/engine ./engine
 go build -o rubyask ./ask
+go build -o xbox ./cmd/xbox
+go build -o xbox-mailbox ./cmd/xbox-mailbox
 echo 'Run ./build/engine model.gguf to listen on 127.0.0.1:8743'

@@ -5,6 +5,8 @@
 /model-license.txt
 /llama-license.txt
 /rubyask
+/xbox
+/xbox-mailbox
 *.download
 /bin/
 /obj/
