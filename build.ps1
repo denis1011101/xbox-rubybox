@@ -37,7 +37,7 @@ $root = $PSScriptRoot.Replace('\','/')
 $env:CGO_CFLAGS = "`"-I$root/$src/include`" `"-I$root/$src/ggml/include`""
 $env:CGO_LDFLAGS = "`"-L$root/build/cpu/src`" `"-L$root/build/cpu/ggml/src`""
 $env:RUBYBOX_TEST_MODEL = Join-Path $PSScriptRoot model.gguf
-go test -tags llama -count=1 '-ldflags=-extldflags=-static' ./engine
+go test -v -tags llama -count=1 '-ldflags=-extldflags=-static' ./engine
 if ($LASTEXITCODE) { throw 'Model self-test failed' }
 go build -tags llama -buildmode=c-shared '-ldflags=-s -w -extldflags=-static' -o rubybox.dll ./engine
 if ($LASTEXITCODE) { throw 'Go DLL build failed' }

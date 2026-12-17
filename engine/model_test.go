@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -88,6 +89,7 @@ func TestLiveTuning(t *testing.T) {
 	if path == "" {
 		t.Skip("set RUBYBOX_TEST_MODEL")
 	}
+	t.Logf("runtime.NumCPU()=%d", runtime.NumCPU())
 	h := &modelHolder{dir: t.TempDir(), settings: lan.DefaultInferenceSettings()}
 	if _, err := h.ActivateModel(path, "model.gguf"); err != nil {
 		t.Fatal(err)
@@ -95,7 +97,11 @@ func TestLiveTuning(t *testing.T) {
 	defer h.UnloadModel()
 	weights := h.current.weights
 	oldCtx := h.current.ctx
-	for _, next := range []lan.InferenceSettings{{Threads: 4, Context: 1024}, {Threads: 6, Context: 4096}} {
+	for _, next := range []lan.InferenceSettings{
+		{Threads: 4, Context: 1024},
+		{Threads: 6, Context: 4096},
+		{Threads: 2, Context: 4096},
+	} {
 		if err := h.Configure(next); err != nil {
 			t.Fatal(err)
 		}
