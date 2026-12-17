@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	// MaxModelBytes caps uploaded GGUF files to a safe ceiling for Xbox One S's
-	// 1024 MiB UWP AppContainer memory limit.
-	MaxModelBytes int64 = 850 << 20
+	// Absolute transport ceiling. The server also enforces its current UWP budget.
+	MaxModelBytes int64 = 3072 << 20
+	AppModelBytes int64 = 850 << 20
+	GameMemoryMiB       = 4096
 	minModelBytes int64 = 64
 )
 
@@ -31,6 +32,19 @@ var (
 
 	validModelNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.[gG][gG][uU][fF]$`)
 )
+
+// ModelLimitBytes reserves space for the UI, backend, context and runtime.
+// File size is a guardrail, not an estimate of actual per-model memory use.
+func ModelLimitBytes(memoryMiB uint64) int64 {
+	if memoryMiB >= GameMemoryMiB {
+		return MaxModelBytes
+	}
+	return AppModelBytes
+}
+
+func modelSizeError(limit int64) error {
+	return fmt.Errorf("лимит GGUF при текущем объёме памяти — %d МиБ", limit>>20)
+}
 
 // ModelInfo describes one GGUF model stored in the server's LocalFolder/models directory.
 type ModelInfo struct {
@@ -50,7 +64,7 @@ type ModelListResponse struct {
 
 // ModelActivator swaps or unloads the live llama.cpp model in RAM.
 // Implementations must unload any currently loaded model before loading a new
-// one so peak RAM stays below Xbox One S's 1024 MiB limit.
+// one to avoid holding two sets of weights in RAM.
 type ModelActivator interface {
 	ActivateModel(path, name string) (displayName string, err error)
 	UnloadModel()

@@ -234,7 +234,7 @@ func FetchStatus(ctx context.Context, cfg AuthConfig) (StatusResponse, error) {
 		return StatusResponse{}, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseSize*2))
 	if err != nil {
 		return StatusResponse{}, err
 	}
@@ -529,6 +529,19 @@ func UploadModel(ctx context.Context, cfg AuthConfig, localPath, remoteName stri
 		return ModelInfo{}, ErrModelTooBig
 	}
 
+	// Older servers only supported the original 850 MiB limit.
+	if fi.Size() > AppModelBytes {
+		st, err := FetchStatus(ctx, cfg)
+		if err != nil {
+			return ModelInfo{}, err
+		}
+		if st.MaxModelMiB == 0 {
+			return ModelInfo{}, errors.New("для больших моделей обновите RubyBox до 0.4.0.0 и включите Game")
+		}
+		if fi.Size() > st.MaxModelMiB<<20 {
+			return ModelInfo{}, modelSizeError(st.MaxModelMiB << 20)
+		}
+	}
 	// Verify GGUF magic header and compute SHA-256 locally before uploading.
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -598,7 +611,7 @@ func SelectModel(ctx context.Context, cfg AuthConfig, name string) (ModelInfo, e
 	if err != nil {
 		return ModelInfo{}, err
 	}
-	client := newPinnedClient(verify, 2*time.Minute)
+	client := newPinnedClient(verify, 5*time.Minute)
 	payload, _ := json.Marshal(modelSelectRequest{Name: cleanName})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/models/select", bytes.NewReader(payload))
 	if err != nil {

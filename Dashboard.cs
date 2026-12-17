@@ -57,6 +57,7 @@ namespace RubyBox {
         readonly TextBlock statusBadgeText;
         readonly Border statusBadge;
         readonly TextBlock addressText;
+        readonly TextBlock inferenceText;
         readonly TextBlock connectionText;
         readonly TextBlock memoryText;
         readonly TextBlock keyText;
@@ -140,6 +141,8 @@ namespace RubyBox {
             rightHeader.Children.Add(addressText);
             rightHeader.Children.Add(connectionText);
             rightHeader.Children.Add(memoryText);
+            inferenceText = new TextBlock { FontSize = 16, FontFamily = MonoFont, Foreground = TextMuted, HorizontalAlignment = HorizontalAlignment.Right };
+            rightHeader.Children.Add(inferenceText);
             SetColumn(rightHeader, 1);
             header.Children.Add(rightHeader);
             SetRow(header, 0);
@@ -352,6 +355,8 @@ namespace RubyBox {
                 }
                 var modelPath = Path.Combine(Package.Current.InstalledLocation.Path, "model.gguf");
                 var stateDir = ApplicationData.Current.LocalFolder.Path;
+                // The native engine must see the actual budget before restoring a large GGUF.
+                RefreshMemory();
                 StartRubyBoxEx(
                     Encoding.UTF8.GetBytes(ip + "\0"),
                     Encoding.UTF8.GetBytes(modelPath + "\0"),
@@ -535,7 +540,10 @@ namespace RubyBox {
             double tokPerSec = GetNumber(snap, "tok_per_sec");
             ulong codeSeq = (ulong)GetNumber(snap, "code_seq");
 
+            int threads = (int)GetNumber(snap, "threads");
+            int context = (int)GetNumber(snap, "context");
             if (!string.IsNullOrEmpty(addr)) addressText.Text = addr;
+            if (threads > 0) inferenceText.Text = $"CPU ×{threads}   ·   Контекст {context}";
             if (!string.IsNullOrEmpty(modelLabel)) modelNameText.Text = modelLabel;
 
             // Hide key automatically as soon as a client connects.

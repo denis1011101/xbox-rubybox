@@ -27,10 +27,10 @@ import (
 
 const (
 	Port            = "8743"
-	MaxBytes        = 4096
+	MaxBytes        = 16384
 	MaxPairBytes    = 1024
 	MaxResponseSize = 65536
-	timeout         = 5 * time.Minute
+	timeout         = 20 * time.Minute
 )
 
 var (
@@ -228,6 +228,10 @@ func NewHandlerWithModels(trust *TrustStore, state *StateStore, models *ModelSto
 			writeJSONResponse(w, http.StatusOK, state.Status())
 			return
 
+		case r.Method == http.MethodPost && r.URL.Path == "/tune":
+			handleTune(w, r, active, state, activator)
+			return
+
 		case r.Method == http.MethodGet && r.URL.Path == "/devices":
 			writeJSONResponse(w, http.StatusOK, map[string]any{"devices": trust.ListDevices()})
 			return
@@ -359,6 +363,11 @@ func handleModelUpload(w http.ResponseWriter, r *http.Request, active chan struc
 		prevPath, _, _ = models.PathFor(prevName)
 	}
 	prevSnap := state.Snapshot()
+	limit := ModelLimitBytes(prevSnap.MemoryLimitMiB)
+	if r.ContentLength > limit {
+		http.Error(w, modelSizeError(limit).Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
 	restoreStateOnErr := func() {
 		if prevSnap.ModelLoaded {
 			state.SetModel(prevSnap.Model, prevSnap.ActiveModelFile, true)
@@ -370,7 +379,7 @@ func handleModelUpload(w http.ResponseWriter, r *http.Request, active chan struc
 
 	state.ResetUploadProgress(name)
 	expectedSHA := r.Header.Get("X-Model-SHA256")
-	limitedBody := http.MaxBytesReader(w, r.Body, MaxModelBytes+1)
+	limitedBody := http.MaxBytesReader(w, r.Body, limit)
 
 	staged, err := models.StageStream(name, limitedBody, expectedSHA, r.ContentLength, func(written, total int64) {
 		state.SetUploadProgress(name, written, total)
@@ -380,7 +389,7 @@ func handleModelUpload(w http.ResponseWriter, r *http.Request, active chan struc
 		status := http.StatusBadRequest
 		if errors.Is(err, ErrModelTooBig) || strings.Contains(err.Error(), "request body too large") {
 			status = http.StatusRequestEntityTooLarge
-			err = ErrModelTooBig
+			err = modelSizeError(limit)
 		}
 		http.Error(w, err.Error(), status)
 		return
@@ -473,6 +482,11 @@ func handleModelSelect(w http.ResponseWriter, r *http.Request, active chan struc
 		return
 	}
 
+	limit := ModelLimitBytes(state.Status().MemoryLimitMiB)
+	if info.SizeBytes > limit {
+		http.Error(w, modelSizeError(limit).Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
 	prevName := models.ActiveName()
 	var prevPath string
 	if prevName != "" {
@@ -620,7 +634,7 @@ func handleRevoke(w http.ResponseWriter, r *http.Request, trust *TrustStore, sta
 func handleRuby(w http.ResponseWriter, r *http.Request, active chan struct{}, state *StateStore, generate StreamGenerate, clientName string, streamMode bool) {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBytes))
 	if err != nil {
-		http.Error(w, "Максимум 4096 байт", http.StatusRequestEntityTooLarge)
+		http.Error(w, fmt.Sprintf("Максимум %d байт", MaxBytes), http.StatusRequestEntityTooLarge)
 		return
 	}
 	task := strings.TrimSpace(string(data))

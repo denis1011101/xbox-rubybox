@@ -15,6 +15,8 @@ const DefaultMemoryLimitMiB = 1024
 
 // Snapshot is exported to the Xbox TV dashboard via C FFI as compact JSON.
 type Snapshot struct {
+	InferenceSettings
+	MaxModelMiB     int64            `json:"max_model_mib"`
 	Version         string           `json:"version"`
 	Model           string           `json:"model"`
 	ActiveModelFile string           `json:"active_model_file,omitempty"`
@@ -43,6 +45,8 @@ type Snapshot struct {
 
 // StatusResponse is returned by GET /status (never includes the session key).
 type StatusResponse struct {
+	InferenceSettings
+	MaxModelMiB     int64   `json:"max_model_mib"`
 	Version         string  `json:"version"`
 	Model           string  `json:"model"`
 	ActiveModelFile string  `json:"active_model_file,omitempty"`
@@ -90,6 +94,8 @@ type StateStore struct {
 	errMsg           string
 	memUsedBytes     uint64
 	memLimitBytes    uint64
+	settings         InferenceSettings
+	tuning           bool
 	hasExternalMem   bool
 	lastUploadReport int64
 	trust            *TrustStore
@@ -99,6 +105,7 @@ type StateStore struct {
 func NewStateStore() *StateStore {
 	return &StateStore{
 		startedAt:     time.Now(),
+		settings:      DefaultInferenceSettings(),
 		seq:           1,
 		modelName:     ModelName,
 		modelLoaded:   true,
@@ -215,7 +222,7 @@ func (s *StateStore) SetReady(addr, key string) {
 	if s.modelLoaded {
 		s.state = "idle"
 		s.statusText = "Жду задание"
-	} else {
+	} else if s.state != "needs_model" {
 		s.state = "needs_model"
 		s.statusText = "Нет модели · отправьте GGUF: xbox model push model.gguf"
 	}
@@ -327,6 +334,27 @@ func (s *StateStore) FinishTask(tokens int, err error, canceled bool) StreamStat
 	}
 }
 
+func (s *StateStore) SetInferenceSettings(settings InferenceSettings) {
+	s.mu.Lock()
+	s.settings = settings
+	s.seq++
+	s.mu.Unlock()
+}
+
+func (s *StateStore) setTuning(busy bool) {
+	s.mu.Lock()
+	s.tuning = busy
+	s.seq++
+	s.mu.Unlock()
+}
+
+// SetMemoryLimitMiB allows a standalone Linux engine to simulate a UWP budget.
+func (s *StateStore) SetMemoryLimitMiB(limit uint64) {
+	s.mu.Lock()
+	s.memLimitBytes = limit << 20
+	s.mu.Unlock()
+}
+
 // UpdateMemoryUsage stores memory numbers reported by UWP MemoryManager.
 func (s *StateStore) UpdateMemoryUsage(usedBytes, limitBytes uint64) {
 	s.mu.Lock()
@@ -391,7 +419,7 @@ func (s *StateStore) Snapshot() Snapshot {
 
 	elapsedMS := s.elapsedMS
 	tokPerSec := s.tokPerSec
-	if s.busy && !s.genStartedAt.IsZero() {
+	if s.state == "generating" && !s.genStartedAt.IsZero() {
 		elapsed := time.Since(s.genStartedAt)
 		elapsedMS = elapsed.Milliseconds()
 		if sec := elapsed.Seconds(); sec > 0.001 && s.tokens > 0 {
@@ -405,6 +433,7 @@ func (s *StateStore) Snapshot() Snapshot {
 		modelLabel = ModelName
 	}
 	snap := Snapshot{
+		InferenceSettings: s.settings, MaxModelMiB: ModelLimitBytes(limitMiB) >> 20,
 		Version:         Version,
 		Model:           modelLabel,
 		ActiveModelFile: s.activeModelFile,
@@ -428,6 +457,11 @@ func (s *StateStore) Snapshot() Snapshot {
 		MemoryLimitMiB:  limitMiB,
 		UptimeSec:       int64(time.Since(s.startedAt).Seconds()),
 	}
+	if s.tuning {
+		snap.Busy = true
+		snap.State = "loading"
+		snap.StatusText = "Применяю настройки…"
+	}
 	if s.trust != nil {
 		snap.TrustedCount = s.trust.TrustedCount()
 		snap.PendingPair = s.trust.PendingSnapshot()
@@ -440,6 +474,7 @@ func (s *StateStore) Snapshot() Snapshot {
 func (s *StateStore) Status() StatusResponse {
 	snap := s.Snapshot()
 	return StatusResponse{
+		InferenceSettings: snap.InferenceSettings, MaxModelMiB: snap.MaxModelMiB,
 		Version:         snap.Version,
 		Model:           snap.Model,
 		ActiveModelFile: snap.ActiveModelFile,

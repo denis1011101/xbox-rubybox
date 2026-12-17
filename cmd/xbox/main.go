@@ -47,6 +47,8 @@ func printUsage(w io.Writer) {
   xbox -- 'задача'                  Явно передать текст задачи (даже если начинается со слова команды)
   xbox < task.txt > draft.rb        Прочитать задачу из stdin, сохранить чистый Ruby-код в файл
   xbox pair <IP> [--name ИМЯ]       Безопасное сопряжение с подтверждением кода на Xbox
+  xbox tune [--threads N] [--context N]  Показать или изменить потоки CPU (1–6) и контекст (1024/2048/4096)
+  xbox tune --reset                 Вернуть 2 потока и контекст 1024
   xbox status [--json]              Статус Xbox, модели, памяти и последней генерации
   xbox deploy setup <IP>            Настроить автодеплой из GitHub Actions на Xbox Device Portal
   xbox deploy [--dry-run|--watch]   Обновить RubyBox на Xbox, запустить и проверить готовность
@@ -142,6 +144,8 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer, stdoutIsTTY, s
 			return 0
 		case "pair":
 			return cmdPair(opts, rest[1:], stderr)
+		case "tune":
+			return cmdTune(opts, rest[1:], stdout, stderr)
 		case "status":
 			return cmdStatus(opts, rest[1:], stdout, stderr)
 		case "deploy":
@@ -346,6 +350,9 @@ func cmdStatus(opts cliOptions, args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "  Состояние:      %s (%s)\n", st.StatusText, busyStr)
 	fmt.Fprintf(stdout, "  Память:         %d / %d МиБ\n", st.MemoryMiB, st.MemoryLimitMiB)
+	if st.Threads > 0 {
+		fmt.Fprintf(stdout, "  Потоки CPU:     %d · контекст: %d токенов · лимит GGUF: %d МиБ\n", st.Threads, st.Context, st.MaxModelMiB)
+	}
 	fmt.Fprintf(stdout, "  Доверенные ПК:  %d\n", st.TrustedDevices)
 	if st.ConnectedClient != "" {
 		fmt.Fprintf(stdout, "  Последний ПК:   %s\n", st.ConnectedClient)
@@ -741,7 +748,7 @@ func cmdInteractive(opts cliOptions, stdin *os.File, stdout, stderr io.Writer) i
 
 	fmt.Fprintf(stderr, "RubyBox %s · %s · %s · Память %d/%d МиБ\n",
 		st.Version, st.Address, st.Model, st.MemoryMiB, st.MemoryLimitMiB)
-	fmt.Fprintln(stderr, "Команды: /status, /save <файл>, /last, /devices, /revoke, /help, /quit (Ctrl+D)")
+	fmt.Fprintln(stderr, "Команды: /status, /tune, /save <файл>, /last, /devices, /revoke, /help, /quit (Ctrl+D)")
 	fmt.Fprintln(stderr, "Ответы модели не выполняются автоматически. Используйте \\ в конце строки для многострочного ввода.")
 
 	sigCh := make(chan os.Signal, 1)
@@ -843,12 +850,16 @@ func handleReplCommand(line string, opts cliOptions, auth lan.AuthConfig, lastCo
 		return true
 	case "/help", "/h":
 		fmt.Fprintln(stderr, "Команды сессии:")
+		fmt.Fprintln(stderr, "  /tune [--threads N] [--context N] — настройки движка")
 		fmt.Fprintln(stderr, "  /status         — состояние Xbox, памяти и модели")
 		fmt.Fprintln(stderr, "  /last           — вывести последний сгенерированный Ruby-код")
 		fmt.Fprintln(stderr, "  /save <файл>    — сохранить последний код в новый файл (или /save! для перезаписи)")
 		fmt.Fprintln(stderr, "  /devices        — список доверенных ПК")
 		fmt.Fprintln(stderr, "  /revoke         — отозвать доверие этого ПК и выйти")
 		fmt.Fprintln(stderr, "  /quit           — выход")
+		return false
+	case "/tune":
+		_ = cmdTune(opts, fields[1:], stderr, stderr)
 		return false
 	case "/status":
 		_ = cmdStatus(opts, nil, stderr, stderr)

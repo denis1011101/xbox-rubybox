@@ -22,13 +22,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 	"unsafe"
 
 	"rubybox/internal/lan"
 )
 
 const (
-	contextSize = 1024
 	batchSize   = 64
 	outputLimit = 384
 )
@@ -42,6 +43,13 @@ type model struct {
 }
 
 func load(path string) (*model, error) {
+	return loadWithSettings(path, lan.DefaultInferenceSettings())
+}
+
+func loadWithSettings(path string, settings lan.InferenceSettings) (*model, error) {
+	if err := settings.Validate(); err != nil {
+		return nil, err
+	}
 	backendOnce.Do(func() {
 		C.llama_backend_init()
 	})
@@ -54,32 +62,82 @@ func load(path string) (*model, error) {
 	if weights == nil {
 		return nil, fmt.Errorf("не удалось загрузить %s", filepath.Base(path))
 	}
-	cp := C.llama_context_default_params()
-	cp.n_ctx = contextSize
-	cp.n_batch = batchSize
-	cp.n_ubatch = batchSize
-	cp.n_threads = 2
-	cp.n_threads_batch = 2
-	ctx := C.llama_init_from_model(weights, cp)
-	if ctx == nil {
-		C.llama_model_free(weights)
+	m := &model{weights: weights}
+	m.ctx = m.newContext(settings)
+	if m.ctx == nil {
+		m.close()
 		return nil, fmt.Errorf("не удалось выделить контекст для %s", filepath.Base(path))
 	}
-	return &model{weights, ctx}, nil
+	return m, nil
+}
+
+func (m *model) newContext(settings lan.InferenceSettings) *C.struct_llama_context {
+	cp := C.llama_context_default_params()
+	cp.n_ctx = C.uint32_t(settings.Context)
+	cp.n_batch = batchSize
+	cp.n_ubatch = batchSize
+	cp.n_threads = C.int32_t(settings.Threads)
+	cp.n_threads_batch = cp.n_threads
+	return C.llama_init_from_model(m.weights, cp)
+}
+
+func (m *model) settings() lan.InferenceSettings {
+	return lan.InferenceSettings{Threads: int(C.llama_n_threads(m.ctx)), Context: int(C.llama_n_ctx(m.ctx))}
+}
+
+// Stage just the KV cache and context. Weights are shared, and the old
+// context remains usable if allocation or writing inference.json fails.
+func (m *model) configure(next lan.InferenceSettings, dir string) error {
+	var replacement *C.struct_llama_context
+	if m.settings().Context != next.Context {
+		replacement = m.newContext(next)
+		if replacement == nil {
+			return errors.New("не удалось выделить новый контекст, прежние настройки сохранены")
+		}
+	}
+	if err := lan.SaveInferenceSettings(dir, next); err != nil {
+		if replacement != nil {
+			C.llama_free(replacement)
+		}
+		return err
+	}
+	if replacement != nil {
+		C.llama_free(m.ctx)
+		m.ctx = replacement
+	} else {
+		C.llama_set_n_threads(m.ctx, C.int32_t(next.Threads), C.int32_t(next.Threads))
+	}
+	return nil
 }
 
 func (m *model) description(filename string) string {
+	// llama_model_desc reports the 0.5B Qwen as "qwen2 1B". Prefer the
+	// model's GGUF name, falling back to the backend for missing labels.
 	var buf [128]C.char
-	n := int(C.llama_model_desc(m.weights, &buf[0], C.size_t(len(buf))))
+	key := C.CString("general.name")
+	defer C.free(unsafe.Pointer(key))
+	n := int(C.llama_model_meta_val_str(m.weights, key, &buf[0], C.size_t(len(buf))))
+	label := func(n int) string {
+		// snprintf returns the untruncated size, which may exceed the buffer.
+		if n <= 0 || n >= len(buf) {
+			return ""
+		}
+		s := C.GoStringN(&buf[0], C.int(n))
+		if !utf8.ValidString(s) || strings.IndexFunc(s, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
+			return ""
+		}
+		return strings.TrimSpace(s)
+	}
+	desc := label(n)
+	if desc == "" {
+		desc = label(int(C.llama_model_desc(m.weights, &buf[0], C.size_t(len(buf)))))
+	}
 	base := strings.TrimSuffix(filepath.Base(filename), filepath.Ext(filename))
-	if n > 0 {
-		desc := strings.TrimSpace(C.GoStringN(&buf[0], C.int(n)))
-		if desc != "" && base != "" && !strings.EqualFold(base, "model") {
+	if desc != "" {
+		if base != "" && !strings.EqualFold(base, "model") && !strings.EqualFold(base, desc) {
 			return base + " · " + desc
 		}
-		if desc != "" {
-			return desc
-		}
+		return desc
 	}
 	if base != "" {
 		return base
@@ -107,7 +165,7 @@ func (m *model) generateStream(ctx context.Context, task string, onDelta func(te
 	input := C.CString(prompt)
 	defer C.free(unsafe.Pointer(input))
 	vocab := C.llama_model_get_vocab(m.weights)
-	tokens := make([]C.llama_token, contextSize-outputLimit)
+	tokens := make([]C.llama_token, int(C.llama_n_ctx(m.ctx))-outputLimit)
 	n := int(C.llama_tokenize(vocab, input, C.int32_t(len(prompt)), &tokens[0], C.int32_t(len(tokens)), false, true))
 	if n <= 0 {
 		return lan.StreamStats{}, lan.ErrTooLong

@@ -32,21 +32,49 @@ var (
 )
 
 // modelHolder owns the single active llama.cpp model instance and guarantees
-// the previous model is unloaded before loading a new one (1024 MiB RAM budget).
+// the previous model is unloaded before loading a new one.
 type modelHolder struct {
-	mu      sync.Mutex
-	current *model
+	mu       sync.Mutex
+	current  *model
+	settings lan.InferenceSettings
+	dir      string
+}
+
+func (h *modelHolder) Configure(next lan.InferenceSettings) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	var err error
+	if h.current == nil {
+		err = lan.SaveInferenceSettings(h.dir, next)
+	} else {
+		err = h.current.configure(next, h.dir)
+	}
+	if err == nil {
+		h.settings = next
+	}
+	return err
 }
 
 func (h *modelHolder) ActivateModel(path, name string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	limit := lan.ModelLimitBytes(state.Status().MemoryLimitMiB)
+	if fi.Size() > limit {
+		return "", fmt.Errorf("файл %s превышает лимит %d МиБ, проверьте режим Game", name, limit>>20)
+	}
 	if h.current != nil {
 		h.current.close()
 		h.current = nil
 		runtime.GC()
 	}
-	m, err := load(path)
+	m, err := loadWithSettings(path, h.settings)
 	if err != nil {
 		return "", err
 	}
@@ -66,8 +94,8 @@ func (h *modelHolder) UnloadModel() {
 
 func (h *modelHolder) GenerateStream(ctx context.Context, task string, onDelta func(string, int) error) (lan.StreamStats, error) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	m := h.current
-	h.mu.Unlock()
 	if m == nil {
 		return lan.StreamStats{}, lan.ErrNoModel
 	}
@@ -81,7 +109,15 @@ func run(ip, port, fallbackModelPath, stateDir string, cliMode bool) error {
 		return err
 	}
 
-	holder := &modelHolder{}
+	settings, loadSettingsErr := lan.LoadInferenceSettings(stateDir)
+	if loadSettingsErr != nil {
+		fmt.Fprintln(os.Stderr, "inference.json:", loadSettingsErr)
+	}
+	if state.Status().MemoryLimitMiB < lan.GameMemoryMiB {
+		settings.Context = lan.DefaultInferenceSettings().Context
+	}
+	state.SetInferenceSettings(settings)
+	holder := &modelHolder{dir: stateDir, settings: settings}
 	defer holder.UnloadModel()
 
 	modelPath, modelName, found := models.ResolveInitial(fallbackModelPath)
@@ -92,7 +128,7 @@ func run(ip, port, fallbackModelPath, stateDir string, cliMode bool) error {
 			// Keep the LAN server running even if an old model file failed so the
 			// user can upload a valid GGUF via `xbox model push`.
 			state.SetNeedsModel()
-			state.SetStatus("needs_model", "Ошибка загрузки "+modelName+" — отправьте GGUF: xbox model push")
+			state.SetStatus("needs_model", "Ошибка загрузки "+modelName+": "+loadErr.Error())
 		} else {
 			if models.Available() {
 				_ = models.SetActive(modelName)
@@ -274,7 +310,13 @@ func main() {
 	ipFlag := flag.String("ip", "127.0.0.1", "private IPv4 address to bind")
 	portFlag := flag.String("port", lan.Port, "TCP port to listen on")
 	stateFlag := flag.String("state", os.Getenv("RUBYBOX_STATE_DIR"), "directory for persistent cert, trusted devices, and GGUF models")
+	limitFlag := flag.Uint64("memory-mib", 1024, "simulated model budget in MiB (1024 for App, 5120 for Game)")
 	flag.Parse()
+	if *limitFlag != 1024 && *limitFlag != 5120 {
+		fmt.Fprintln(os.Stderr, "-memory-mib: 1024 or 5120")
+		os.Exit(2)
+	}
+	state.SetMemoryLimitMiB(*limitFlag)
 
 	var modelArg string
 	switch flag.NArg() {

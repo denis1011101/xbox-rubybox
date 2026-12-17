@@ -1,6 +1,10 @@
 # Fish completions for xbox (Xbox RubyBox CLI)
 complete -c xbox -f
 
+complete -c xbox -n "__fish_use_subcommand" -a tune -d "Потоки CPU и контекст модели"
+complete -c xbox -n "__fish_seen_subcommand_from tune" -l threads -x -a "1 2 3 4 5 6" -d "Потоки CPU"
+complete -c xbox -n "__fish_seen_subcommand_from tune" -l context -x -a "1024 2048 4096" -d "Контекст в токенах"
+complete -c xbox -n "__fish_seen_subcommand_from tune" -l reset -d "Вернуть 2 потока и контекст 1024"
 complete -c xbox -n "__fish_use_subcommand" -a pair -d "Безопасное сопряжение с подтверждением на Xbox"
 complete -c xbox -n "__fish_use_subcommand" -a status -d "Состояние Xbox, модели и памяти"
 complete -c xbox -n "__fish_use_subcommand" -a deploy -d "Автоматический деплой RubyBox на Xbox (setup, --dry-run, --watch)"
