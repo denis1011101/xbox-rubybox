@@ -1,4 +1,8 @@
+//go:debug x509negativeserial=1
+
 // Command xbox is the interactive and pipe-friendly CLI for Xbox RubyBox.
+// Some Xbox Device Portal certificates have negative serial numbers.
+// Allow parsing these certificates, still requiring the pinned SHA-256.
 // It streams Ruby code simultaneously with the Xbox TV display, outputs pure
 // Ruby source on stdout for redirection, and never executes model output.
 package main
@@ -44,6 +48,8 @@ func printUsage(w io.Writer) {
   xbox < task.txt > draft.rb        Прочитать задачу из stdin, сохранить чистый Ruby-код в файл
   xbox pair <IP> [--name ИМЯ]       Безопасное сопряжение с подтверждением кода на Xbox
   xbox status [--json]              Статус Xbox, модели, памяти и последней генерации
+  xbox deploy setup <IP>            Настроить автодеплой из GitHub Actions на Xbox Device Portal
+  xbox deploy [--dry-run|--watch]   Обновить RubyBox на Xbox, запустить и проверить готовность
   xbox model list [--json]          Список GGUF-моделей в LocalFolder на Xbox (алиас: models)
   xbox model push <file.gguf>       Загрузить GGUF-модель на Xbox по LAN (один раз)
   xbox model use <name.gguf>        Переключить активную модель на Xbox без пересборки
@@ -138,6 +144,8 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer, stdoutIsTTY, s
 			return cmdPair(opts, rest[1:], stderr)
 		case "status":
 			return cmdStatus(opts, rest[1:], stdout, stderr)
+		case "deploy":
+			return cmdDeploy(opts, rest[1:], stdin, stdout, stderr)
 		case "model":
 			return cmdModel(opts, rest[1:], stdout, stderr, stderrIsTTY)
 		case "models":

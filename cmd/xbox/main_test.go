@@ -250,3 +250,43 @@ func TestXboxCLIModelPushListUseRm(t *testing.T) {
 		t.Fatalf("expected 1 model remaining, got %d", len(list2.Models))
 	}
 }
+
+func TestXboxCLIDoubleDashPreservesDeployAsPrompt(t *testing.T) {
+	t.Setenv("RUBYBOX_KEY", "")
+	host, port, ts, _ := startMockXbox(t, func(ctx context.Context, task string, onDelta func(string, int) error) (lan.StreamStats, error) {
+		if task != "deploy helper in ruby" {
+			t.Errorf("unexpected task %q", task)
+		}
+		_ = onDelta("def deploy; :ok; end", 5)
+		return lan.StreamStats{Tokens: 5, ElapsedMS: 50, TokPerSec: 100}, nil
+	})
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	go func() {
+		for range 40 {
+			if p := ts.PendingSnapshot(); p != nil {
+				_, _ = ts.ApprovePairing(p.ID)
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"--config", cfgPath, "--port", port, "pair", host}, os.Stdin, &out, &errBuf, false, false); code != 0 {
+		t.Fatalf("pair failed: %d %s", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "--", "deploy helper in ruby"}, os.Stdin, &out, &errBuf, false, false); code != 0 {
+		t.Fatalf("xbox -- 'deploy ...' failed: %d %s", code, errBuf.String())
+	}
+	if out.String() != "def deploy; :ok; end\n" {
+		t.Fatalf("unexpected stdout: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"deploy", "--help"}, os.Stdin, &out, &errBuf, false, false); code != 0 || !strings.Contains(out.String(), "xbox deploy setup") {
+		t.Fatalf("deploy --help failed: %d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}

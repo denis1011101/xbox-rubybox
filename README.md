@@ -40,6 +40,30 @@ fish_add_path ~/.local/bin
 
 ---
 
+## Автоматический деплой с Linux-ПК (`xbox deploy`)
+
+Подробное руководство, план версионирования и чеклист проверки на железе — в [docs/deploy-and-versioning.md](docs/deploy-and-versioning.md).
+
+```bash
+# 1. Однократная настройка (сверка SHA-1 с Dev Home, путь к модели, проверка gh)
+xbox deploy setup 192.168.0.100
+
+# 2. Предпросмотр без изменений на Xbox
+xbox deploy --dry-run
+
+# 3. Обновить из последней успешной сборки main, запустить и проверить модель
+xbox deploy
+
+# 4. Конкретный запуск Actions или локальный ZIP со сверкой SHA-256
+xbox deploy --run 49604759855
+xbox deploy --zip ./Xbox-RubyBox-x64.zip --sha256 <SHA256>
+
+# 5. Наблюдение за новыми сборками main на переднем плане до Ctrl+C
+xbox deploy --watch
+```
+
+---
+
 ## Первое подключение, сопряжение и загрузка модели на Xbox
 
 1. Обнови пакет RubyBox до версии **0.3.0.0** в Xbox Device Portal (**Home → My games & apps → Add**). Поскольку `Package.appxmanifest` использует то же имя пакета `XboxRubyBox` и новую версию `0.3.0.0`, поверх установленной версии выполняется штатное обновление, а `LocalFolder` с моделями и доверенными ПК сохраняется.

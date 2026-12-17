@@ -26,8 +26,8 @@ $env:CGO_ENABLED = '1'
 $env:CC = 'gcc'
 $env:CXX = 'g++'
 $env:GOARCH = 'amd64'
-go test -count=1 ./internal/lan ./internal/client ./ask ./cmd/xbox
-if ($LASTEXITCODE) { throw 'Xbox LAN and CLI tests failed' }
+go test -count=1 ./internal/lan ./internal/client ./internal/deploy ./ask ./cmd/xbox
+if ($LASTEXITCODE) { throw 'Xbox LAN, deploy, and CLI tests failed' }
 cmake -C cpu.cmake -G Ninja -S $src -B build/cpu -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
 if ($LASTEXITCODE) { throw 'CMake configuration failed' }
 cmake --build build/cpu --target llama --parallel 3
